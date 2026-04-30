@@ -937,6 +937,9 @@ int trilogy_query_recv(trilogy_conn_t *conn, uint64_t *column_count_out)
     case TRILOGY_PACKET_ERR:
         return read_err_packet(conn);
 
+    case TRILOGY_PACKET_LOCAL_INFILE_REQUEST:
+        return TRILOGY_HAVE_LOCAL_INFILE_REQUEST;
+
     default: {
         trilogy_result_packet_t result_packet;
         err = trilogy_parse_result_packet(conn->packet_buffer.buff, conn->packet_buffer.len, &result_packet);
@@ -951,6 +954,79 @@ int trilogy_query_recv(trilogy_conn_t *conn, uint64_t *column_count_out)
 
         return TRILOGY_HAVE_RESULTS;
     }
+    }
+}
+
+int trilogy_read_local_infile_path(trilogy_conn_t *conn, const char **path_out, size_t *path_len_out)
+{
+    if (conn->packet_buffer.len < 1 || conn->packet_buffer.buff[0] != TRILOGY_PACKET_LOCAL_INFILE_REQUEST) {
+        return TRILOGY_PROTOCOL_VIOLATION;
+    }
+
+    *path_out = (const char *)(conn->packet_buffer.buff + 1);
+    *path_len_out = conn->packet_buffer.len - 1;
+
+    return TRILOGY_OK;
+}
+
+static int build_local_infile_packet(trilogy_conn_t *conn, const void *data, size_t len)
+{
+    trilogy_builder_t builder;
+
+    int rc = trilogy_builder_init(&builder, &conn->packet_buffer, conn->packet_parser.sequence_number);
+    if (rc < 0) {
+        return rc;
+    }
+
+    if (len > 0) {
+        rc = trilogy_builder_write_buffer(&builder, data, len);
+        if (rc < 0) {
+            return rc;
+        }
+    }
+
+    trilogy_builder_finalize(&builder);
+    conn->packet_parser.sequence_number = builder.seq;
+
+    return TRILOGY_OK;
+}
+
+int trilogy_send_local_infile_packet(trilogy_conn_t *conn, const void *data, size_t len)
+{
+    int rc = build_local_infile_packet(conn, data, len);
+    if (rc < 0) {
+        return rc;
+    }
+
+    return begin_write(conn);
+}
+
+int trilogy_send_local_infile_eof(trilogy_conn_t *conn)
+{
+    int rc = build_local_infile_packet(conn, NULL, 0);
+    if (rc < 0) {
+        return rc;
+    }
+
+    return begin_write(conn);
+}
+
+int trilogy_local_infile_recv(trilogy_conn_t *conn)
+{
+    int rc = read_packet(conn);
+    if (rc < 0) {
+        return rc;
+    }
+
+    switch (current_packet_type(conn)) {
+    case TRILOGY_PACKET_OK:
+        return read_ok_packet(conn);
+
+    case TRILOGY_PACKET_ERR:
+        return read_err_packet(conn);
+
+    default:
+        return TRILOGY_UNEXPECTED_PACKET;
     }
 }
 
