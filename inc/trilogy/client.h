@@ -384,9 +384,19 @@ int trilogy_query_send(trilogy_conn_t *conn, const char *query, size_t query_len
  *                    will be set to the number of columns in the result set.
  *
  * Return values:
- *   TRILOGY_OK                 - The query response was received and fully read.
- *   TRILOGY_HAVE_RESULTS       - The query response was received and there are
- *                                results to be read.
+ *   TRILOGY_OK                       - The query response was received and fully read.
+ *   TRILOGY_HAVE_RESULTS             - The query response was received and there are
+ *                                      results to be read.
+ *   TRILOGY_HAVE_LOCAL_INFILE_REQUEST - The server is requesting the contents of
+ *                                       a local file. The caller must read the
+ *                                       requested path with
+ *                                       `trilogy_read_local_infile_path`, send
+ *                                       the file contents via
+ *                                       `trilogy_send_local_infile_packet` (one or
+ *                                       more times), terminate with
+ *                                       `trilogy_send_local_infile_eof`, then read
+ *                                       the final response with
+ *                                       `trilogy_local_infile_recv`.
  *   TRILOGY_AGAIN              - The socket wasn't ready for reading. The caller
  *                                should wait for readability using `conn->sock`.
  *                                Then call this function until it returns a
@@ -398,6 +408,71 @@ int trilogy_query_send(trilogy_conn_t *conn, const char *query, size_t query_len
  *   TRILOGY_SYSERR             - A system error occurred, check errno.
  */
 int trilogy_query_recv(trilogy_conn_t *conn, uint64_t *column_count_out);
+
+/* trilogy_read_local_infile_path - Extract the requested file path from a
+ * LOCAL INFILE request packet.
+ *
+ * This must only be called when `trilogy_query_recv` returned
+ * TRILOGY_HAVE_LOCAL_INFILE_REQUEST. The pointer returned via `path_out` is
+ * only valid until the next API call on this connection; the caller should
+ * copy it if it needs to be kept.
+ *
+ * conn        - A connected trilogy_conn_t pointer.
+ * path_out    - Out parameter; pointer into the connection's packet buffer
+ *               containing the requested file path (not NUL terminated).
+ * path_len_out - Out parameter; length of the requested file path in bytes.
+ *
+ * Return values:
+ *   TRILOGY_OK                 - The path was extracted successfully.
+ *   TRILOGY_PROTOCOL_VIOLATION - The packet did not contain a valid request.
+ */
+int trilogy_read_local_infile_path(trilogy_conn_t *conn, const char **path_out, size_t *path_len_out);
+
+/* trilogy_send_local_infile_packet - Send a chunk of file content as part of
+ * a LOCAL INFILE response. Call once or more, then terminate the response with
+ * `trilogy_send_local_infile_eof`.
+ *
+ * conn - A connected trilogy_conn_t pointer.
+ * data - A pointer to the file data to send.
+ * len  - Number of bytes to send. Must be greater than 0; an empty payload
+ *        signals end-of-data and should be sent via
+ *        `trilogy_send_local_infile_eof` instead.
+ *
+ * Return values:
+ *   TRILOGY_OK     - The chunk was successfully sent.
+ *   TRILOGY_AGAIN  - The socket wasn't ready for writing.
+ *   TRILOGY_SYSERR - A system error occurred, check errno.
+ */
+int trilogy_send_local_infile_packet(trilogy_conn_t *conn, const void *data, size_t len);
+
+/* trilogy_send_local_infile_eof - Send an empty packet to signal end-of-data
+ * for a LOCAL INFILE response. After this call, the caller must invoke
+ * `trilogy_local_infile_recv` to read the final response.
+ *
+ * conn - A connected trilogy_conn_t pointer.
+ *
+ * Return values:
+ *   TRILOGY_OK     - The EOF packet was sent.
+ *   TRILOGY_AGAIN  - The socket wasn't ready for writing.
+ *   TRILOGY_SYSERR - A system error occurred, check errno.
+ */
+int trilogy_send_local_infile_eof(trilogy_conn_t *conn);
+
+/* trilogy_local_infile_recv - Read the final OK/ERR packet after a LOCAL
+ * INFILE response sequence has been sent.
+ *
+ * conn - A connected trilogy_conn_t pointer.
+ *
+ * Return values:
+ *   TRILOGY_OK                 - The server accepted the file and the
+ *                                connection is ready for another command.
+ *   TRILOGY_AGAIN              - The socket wasn't ready for reading.
+ *   TRILOGY_UNEXPECTED_PACKET  - The response packet wasn't what was expected.
+ *   TRILOGY_PROTOCOL_VIOLATION - An error occurred while parsing the packet.
+ *   TRILOGY_CLOSED_CONNECTION  - The connection is closed.
+ *   TRILOGY_SYSERR             - A system error occurred, check errno.
+ */
+int trilogy_local_infile_recv(trilogy_conn_t *conn);
 
 /* trilogy_read_column - Read a column from the result set.
  *

@@ -1266,6 +1266,53 @@ class ClientTest < TrilogyTest
     end
   end
 
+  def test_local_infile_load_data
+    client = new_tcp_client(local_infile: true)
+    create_test_table(client)
+    client.query "TRUNCATE test"
+
+    csv = Tempfile.new(["trilogy_local_infile", ".csv"])
+    begin
+      csv.write("hello\nworld\n")
+      csv.flush
+
+      result = client.query(
+        "LOAD DATA LOCAL INFILE '#{csv.path}' INTO TABLE test " \
+        "FIELDS TERMINATED BY ',' LINES TERMINATED BY '\\n' (varchar_test)"
+      )
+      assert_equal 2, result.affected_rows
+
+      rows = client.query("SELECT varchar_test FROM test ORDER BY varchar_test").rows
+      assert_equal [["hello"], ["world"]], rows
+    ensure
+      csv.close
+      csv.unlink
+      ensure_closed client
+    end
+  end
+
+  def test_local_infile_disabled_by_default
+    client = new_tcp_client
+    create_test_table(client)
+
+    csv = Tempfile.new(["trilogy_local_infile", ".csv"])
+    begin
+      csv.write("denied\n")
+      csv.flush
+
+      assert_raises Trilogy::ProtocolError do
+        client.query(
+          "LOAD DATA LOCAL INFILE '#{csv.path}' INTO TABLE test " \
+          "FIELDS TERMINATED BY ',' LINES TERMINATED BY '\\n' (varchar_test)"
+        )
+      end
+    ensure
+      csv.close
+      csv.unlink
+      ensure_closed client
+    end
+  end
+
   if defined?(Process.fork)
     def test_free_on_exit
       pid = fork do

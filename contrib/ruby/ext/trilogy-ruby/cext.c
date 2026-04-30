@@ -164,7 +164,7 @@ static ID id_socket, id_host, id_port, id_username, id_password, id_found_rows, 
     id_password, id_database, id_enable_cleartext_plugin,
     id_ssl_ca, id_ssl_capath, id_ssl_cert, id_ssl_cipher, id_ssl_crl, id_ssl_crlpath, id_ssl_key,
     id_ssl_mode, id_tls_ciphersuites, id_tls_min_version, id_tls_max_version, id_multi_statement, id_multi_result,
-    id_from_code, id_from_errno, id_max_allowed_packet;
+    id_local_infile, id_from_code, id_from_errno, id_max_allowed_packet;
 
 struct trilogy_ctx {
     trilogy_conn_t conn;
@@ -699,6 +699,10 @@ static VALUE rb_trilogy_connect(VALUE self, VALUE raw_socket, VALUE encoding, VA
         connopt.flags |= TRILOGY_CAPABILITIES_MULTI_STATEMENTS;
     }
 
+    if (RTEST(rb_hash_aref(opts, ID2SYM(id_local_infile)))) {
+        connopt.flags |= TRILOGY_CAPABILITIES_LOCAL_FILES;
+    }
+
     if ((val = rb_hash_aref(opts, ID2SYM(id_ssl_ca))) != Qnil) {
         Check_Type(val, T_STRING);
         connopt.ssl_ca = StringValueCStr(val);
@@ -899,6 +903,85 @@ static VALUE read_query_error(struct read_query_response_state *args, int rc, co
     return Qundef;
 }
 
+// Stream the contents of the file requested via a LOCAL INFILE protocol message
+// to the server, then read the final OK/ERR response. Returns TRILOGY_OK on
+// successful completion (server accepted the file) or a negative error code.
+static int handle_local_infile_request(struct trilogy_ctx *ctx)
+{
+    const char *path = NULL;
+    size_t path_len = 0;
+
+    int rc = trilogy_read_local_infile_path(&ctx->conn, &path, &path_len);
+    if (rc < 0) {
+        return rc;
+    }
+
+    // The path pointer becomes invalid as soon as we issue another protocol
+    // call, so copy it into a NUL-terminated local buffer first.
+    char *path_buf = xmalloc(path_len + 1);
+    memcpy(path_buf, path, path_len);
+    path_buf[path_len] = '\0';
+
+    int fd = open(path_buf, O_RDONLY | O_CLOEXEC);
+    xfree(path_buf);
+
+    if (fd >= 0) {
+        // Stream file contents to the server in chunks. The trilogy builder
+        // splits oversized payloads into multiple protocol packets internally.
+        char buf[16384];
+        for (;;) {
+            ssize_t nread = read(fd, buf, sizeof(buf));
+            if (nread == 0) {
+                break;
+            }
+            if (nread < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                close(fd);
+                // Best-effort: still send EOF so the server can reply with an
+                // error and the connection stays in sync.
+                (void)trilogy_send_local_infile_eof(&ctx->conn);
+                (void)flush_writes(ctx);
+                return TRILOGY_SYSERR;
+            }
+            rc = trilogy_send_local_infile_packet(&ctx->conn, buf, (size_t)nread);
+            if (rc == TRILOGY_AGAIN) {
+                rc = flush_writes(ctx);
+            }
+            if (rc < 0) {
+                close(fd);
+                return rc;
+            }
+        }
+        close(fd);
+    }
+    // If `open` failed we deliberately fall through and send EOF without any
+    // file content. The server will respond with an ERR packet that we then
+    // surface to the caller.
+
+    rc = trilogy_send_local_infile_eof(&ctx->conn);
+    if (rc == TRILOGY_AGAIN) {
+        rc = flush_writes(ctx);
+    }
+    if (rc < 0) {
+        return rc;
+    }
+
+    for (;;) {
+        rc = trilogy_local_infile_recv(&ctx->conn);
+        if (rc != TRILOGY_AGAIN) {
+            break;
+        }
+        rc = trilogy_sock_wait_read(ctx->conn.socket);
+        if (rc != TRILOGY_OK) {
+            return rc;
+        }
+    }
+
+    return rc;
+}
+
 static VALUE read_query_response(VALUE vargs)
 {
     struct read_query_response_state *args = (void *)vargs;
@@ -916,6 +999,14 @@ static VALUE read_query_response(VALUE vargs)
 
         if (rc == TRILOGY_OK || rc == TRILOGY_HAVE_RESULTS) {
             break;
+        }
+
+        if (rc == TRILOGY_HAVE_LOCAL_INFILE_REQUEST) {
+            rc = handle_local_infile_request(ctx);
+            if (rc == TRILOGY_OK) {
+                break;
+            }
+            return read_query_error(args, rc, "trilogy_local_infile_recv");
         }
 
         if (rc != TRILOGY_AGAIN) {
@@ -1465,6 +1556,7 @@ RUBY_FUNC_EXPORTED void Init_cext(void)
     id_tls_max_version = rb_intern("tls_max_version");
     id_multi_statement = rb_intern("multi_statement");
     id_multi_result = rb_intern("multi_result");
+    id_local_infile = rb_intern("local_infile");
     id_from_code = rb_intern("from_code");
     id_from_errno = rb_intern("from_errno");
 

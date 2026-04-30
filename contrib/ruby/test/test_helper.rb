@@ -1,5 +1,6 @@
 require "trilogy"
 require "socket"
+require "tempfile"
 require "timeout"
 
 require "minitest/autorun"
